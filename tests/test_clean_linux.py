@@ -962,7 +962,10 @@ def test_colima_stopped_runs_nothing_and_everything_is_info_only():
                         ["kubectl", "--context", "colima", "get", "pods"], ["limactl", "list"], ["kind", "get"]):
                 assert refused(bad), bad
         assert not tools(calls), tools(calls)
-        assert found == []                       # Colima stopped: the area does not exist at all
+        # Colima stopped: only file sizes (never any docker/colima/kubectl call) plus a note, all information-only
+        assert all(f.rec == cm.KEEP and f.action == cm.ACT_NONE for f in found), found
+        assert not any(f.title.startswith("Docker ") for f in found), found
+        assert (not found) or any("stopped" in f.title for f in found), found
         assert os.path.exists(H + "/.colima/_lima/colima/serial.log")
 
 
@@ -2638,14 +2641,17 @@ def mutating(calls):
 WH = WHICH + cm.CONTAINER_TOOLS
 
 
-def test_docker_area_exists_only_while_colima_runs():
+def test_docker_area_shows_disk_sizes_always_and_queries_only_while_colima_runs():
     with sandbox() as (T, H):
         colima_home(H)
         with stub_subprocess(CANNED, which=WH) as calls, terminal(False) as out:
             ctx = cm.Ctx(cm.default_opts())
             res = cm.scan_all(ctx, quiet=True)
             cm.dashboard(ctx, res, False)
-        assert res["docker"] == [] and not tools(calls) and "Docker / Colima" not in out.getvalue()
+        # stopped: only file sizes and a note (no docker/colima/kubectl call), and the row is on the dashboard
+        assert res["docker"] and all(f.rec == cm.KEEP and f.action == cm.ACT_NONE for f in res["docker"])
+        assert not any(f.title.startswith("Docker ") for f in res["docker"]) and not tools(calls)
+        assert any("stopped" in f.title for f in res["docker"]) and "Docker / Colima" in out.getvalue()
     with sandbox() as (T, H):
         sock, canned = colima_up(T, H)
         with stub_subprocess(canned, which=WH) as calls, terminal(True, ["b"]) as out:

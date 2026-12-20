@@ -29,7 +29,8 @@ Usage:
   clean_linux --area caches,logs ...   limit to some areas (see --list-areas)
   clean_linux --dry-run --clean recommended     simulate only
 
-Docker / Colima (area 14) appears only while Colima runs. Its sizes are information; in the interactive menu, key
+Docker / Colima (area 14) always shows how much space Colima's disks take; Docker and Kubernetes are queried only while
+Colima runs. The sizes are information; in the interactive menu, key
 c opens Colima so you can remove images, containers, volumes and Kubernetes pods yourself, one confirmed batch
 (you type yes) at a time. It is never part of --clean, -y, Smart Clean or a non-interactive run.
 """
@@ -1374,7 +1375,7 @@ AREAS = [
     ("editors", "Code Editors", "VS Code family: old extensions, caches, orphan workspace data"),
     ("dev", "Developer Tools & Package Caches", "npm, pip, Maven, Gradle, Sonar, NVM, AI models …"),
     ("projects", "Project Junk", "node_modules, venvs, target/, build/, __pycache__"),
-    ("docker", "Docker / Colima", "Shown only while Colima runs: sizes are information; open it with  c  to remove "
+    ("docker", "Docker / Colima", "Colima disk sizes always; images/pods only while it runs. Open it with  c  to remove "
                                   "images, containers, volumes, pods"),
     ("wine", "Wine & Bottles", "Wine prefix, Bottles templates/runners, Wine caches"),
     ("hogs", "Hidden Space Hogs", "Huge files hidden inside app data and dot-folders"),
@@ -3750,8 +3751,9 @@ COLIMA_OWNERS = ["colima", "limactl", "qemu-system-x86_64"]
 
 
 def scan_docker(ctx: Ctx) -> List[Finding]:
-    """The area exists only while Colima runs (nothing is queried or listed otherwise). The sizes are information;
-    removals happen only in the interactive drill-in (colima_drill), never from here."""
+    """Colima's disk sizes are listed whether or not Colima runs (they are just files). Docker/Kubernetes are queried
+    only while Colima runs. The sizes are information; removals happen only in the interactive drill-in
+    (colima_drill), never from here."""
     out: List[Finding] = []
     j = os.path.join
     ctx.claim(*(container_roots() + [j(HOME, ".docker")]))
@@ -3760,8 +3762,6 @@ def scan_docker(ctx: Ctx) -> List[Finding]:
         out.append(mk("docker", title, KEEP, why, paths=paths, action=ACT_NONE, keep_zero=True, **kw))
 
     running = colima_running()
-    if not running:
-        return out
     desktop = j(HOME, ".docker", "desktop", "vms")
     if isdir(desktop):
         info("Docker Desktop virtual machine", "Docker Desktop's disk. Manage it in Docker Desktop.",
@@ -3788,6 +3788,10 @@ def scan_docker(ctx: Ctx) -> List[Finding]:
             info("Colima / Lima logs", "VM log files. Information only.", paths=logs, location=j(lima, "colima"))
     for profile, sock in sorted(running.items()):
         _docker_info(out, profile, sock)
+    if out and not running:
+        info("Colima is stopped: images, containers, volumes and pods are not listed",
+             "Only the disk sizes above are shown. Start Colima and re-scan (R) to list and remove its images, "
+             "containers, volumes and pods.", size=0)
     return out
 
 
@@ -7661,7 +7665,7 @@ def dashboard(ctx: Ctx, res: Dict[str, List[Finding]], dry_run: bool):
     for i, (key, title, _) in enumerate(AREAS, 1):
         fs = [f for f in res.get(key, []) if f.status != "done"]
         if key == "docker" and not fs:
-            continue                     # the Docker / Colima area appears only while Colima runs
+            continue                     # no Colima files at all: nothing to show
         r = [f for f in fs if f.rec == REC]
         v = [f for f in fs if f.rec == REV]
         tot_r += r
