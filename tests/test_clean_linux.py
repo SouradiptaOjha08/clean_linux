@@ -962,9 +962,7 @@ def test_colima_stopped_runs_nothing_and_everything_is_info_only():
                         ["kubectl", "--context", "colima", "get", "pods"], ["limactl", "list"], ["kind", "get"]):
                 assert refused(bad), bad
         assert not tools(calls), tools(calls)
-        assert found and all(f.action == cm.ACT_NONE and not f.cmds and f.rec == cm.KEEP for f in found)
-        titles = " | ".join(f.title for f in found)
-        assert "data disk" in titles and "VM system disk" in titles and "logs" in titles and "stopped" in titles
+        assert found == []                       # Colima stopped: the area does not exist at all
         assert os.path.exists(H + "/.colima/_lima/colima/serial.log")
 
 
@@ -1201,6 +1199,7 @@ def test_small_fixes_trash_dates_and_declined_commands():
 def test_b3_colima_is_information_only():
     with sandbox() as (T, H):
         colima_home(H)
+        fake_proc(T + "/proc", 101, "limactl", ["limactl", "hostagent", "--pidfile", "/x", "colima"])
         with stub_subprocess(CANNED, which=WHICH + ("colima",)):
             found = cm.scan_docker(stub_ctx())
         for start in ("Colima container data disk", "Colima VM"):
@@ -2577,6 +2576,277 @@ def test_file_names_with_control_characters_cannot_fake_plan_lines():
         assert "\n      [x]       0 B  ~/.cache/nothing" not in text and "innocent\\n" in text, text
         changed, out2 = uninstall(apps_ctx(), st, "Demo", ["", "Demo", "y", "", ""])
         assert "innocent\n      [x]" not in out2
+
+
+# ------------------------------------------------------------------ Docker / Colima drill-in
+
+def _df(images, containers, volumes):
+    return json.dumps({"Images": images, "Containers": containers, "Volumes": volumes, "BuildCache": []})
+
+
+def _img(i, repo, tag, size, users):
+    return {"ID": "sha256:" + ("%x" % i) * 64 if False else "sha256:" + (("%02x" % i) * 32), "Repository": repo,
+            "Tag": tag, "Size": size, "Containers": str(users)}
+
+
+def _ctr(i, name, image, state, labels=""):
+    return {"ID": ("%02x" % i) * 32, "Names": name, "Image": image, "State": state, "Status": state.title(),
+            "Size": "250kB", "Labels": labels}
+
+
+IMG_USED, IMG_OLD, IMG_KIND = _img(1, "web", "1", "600MB", 1), _img(2, "old", "1", "300MB", 0), \
+    _img(3, "kindest/node", "v1.33.1", "1GB", 1)
+CTRS = [_ctr(10, "dead-db", IMG_OLD["ID"], "exited"), _ctr(11, "runner", IMG_USED["ID"], "running"),
+        _ctr(12, "kind-cluster-worker", IMG_KIND["ID"], "exited", "io.x-k8s.kind.cluster=kind-cluster")]
+VOLS = [{"Name": "dbdata", "Size": "3.8GB", "Links": "0"}, {"Name": "busy", "Size": "10MB", "Links": "1"}]
+DF_JSON = _df([IMG_USED, IMG_OLD, IMG_KIND], CTRS, VOLS)
+
+
+def _pod(ns, name, owner=None):
+    md = {"namespace": ns, "name": name}
+    if owner:
+        md["ownerReferences"] = [{"kind": owner}]
+    return {"metadata": md, "status": {"phase": "Running"}}
+
+
+PODS_JSON = json.dumps({"items": [_pod("default", "web-abc", "ReplicaSet"), _pod("default", "lonely"),
+                                  _pod("kube-system", "coredns-1", "ReplicaSet")]})
+
+
+def colima_up(T, H, df=DF_JSON, pods=PODS_JSON, ctx="kind-kind-cluster", rm_rc=0):
+    colima_home(H)
+    fake_proc(T + "/proc", 101, "limactl", ["limactl", "hostagent", "--pidfile", "/x", "colima"])
+    sock = H + "/.colima/default/docker.sock"
+    u = "unix://" + sock
+    canned = dict(CANNED)
+    canned[("docker", "--host", u, "system", "df", "-v")] = (0, df)
+    canned[("docker", "--host", u, "system", "df", "--format")] = (0, "Images|2GB|1GB (50%)\n")
+    for verb in (("rmi",), ("rm",), ("volume", "rm")):
+        canned[("docker", "--host", u) + verb] = (rm_rc, "")
+    canned[("kubectl", "config", "current-context")] = (0, ctx + "\n")
+    canned[("kubectl", "--context", ctx, "get", "pods")] = (0, pods) if pods is not None else (1, "")
+    canned[("kubectl", "--context", ctx, "delete")] = (rm_rc, "")
+    return sock, canned
+
+
+def mutating(calls):
+    return [a for a in calls if (a[:3] == ["docker", "--host", a[2] if len(a) > 2 else ""] and
+                                 a[3:4] in (["rmi"], ["rm"]) or a[3:5] == ["volume", "rm"])
+            or (a[:1] == ["kubectl"] and "delete" in a)]
+
+
+WH = WHICH + cm.CONTAINER_TOOLS
+
+
+def test_docker_area_exists_only_while_colima_runs():
+    with sandbox() as (T, H):
+        colima_home(H)
+        with stub_subprocess(CANNED, which=WH) as calls, terminal(False) as out:
+            ctx = cm.Ctx(cm.default_opts())
+            res = cm.scan_all(ctx, quiet=True)
+            cm.dashboard(ctx, res, False)
+        assert res["docker"] == [] and not tools(calls) and "Docker / Colima" not in out.getvalue()
+    with sandbox() as (T, H):
+        sock, canned = colima_up(T, H)
+        with stub_subprocess(canned, which=WH) as calls, terminal(True, ["b"]) as out:
+            ctx = cm.Ctx(cm.default_opts())
+            res = cm.scan_all(ctx, quiet=True)
+            titles = " | ".join(f.title for f in res["docker"])
+            assert "data disk" in titles and "VM system disk" in titles
+            assert all(f.action == cm.ACT_NONE and not f.cmds for f in res["docker"])
+            cm.area_view(ctx, res, "docker", {"dry": False})
+        assert "open Colima" in out.getvalue()
+        assert not mutating(calls)
+
+
+def test_colima_drill_lists_images_containers_volumes_pods():
+    with sandbox() as (T, H):
+        sock, canned = colima_up(T, H)
+        with stub_subprocess(canned, which=WH) as calls, terminal(True, ["b"]) as out:
+            assert cm.colima_drill(stub_ctx(), {"dry": False}) is False
+        text = out.getvalue()
+        for want in ("old:1", "web:1", "dead-db", "runner", "dbdata", "default/web-abc", "kind-kind-cluster",
+                     "in use by 1 container", "stop it yourself first", "kind Kubernetes cluster",
+                     "system namespace"):
+            assert want in text, want
+        assert not mutating(calls)
+        inv = cm.docker_inventory(sock)
+        with stub_subprocess(canned, which=WH):
+            inv = cm.docker_inventory(sock)
+            ctxn, pods, _ = cm.kube_pods("default")
+        byl = {i.label: i for i in inv["image"] + inv["container"] + inv["volume"] + pods}
+        assert not byl["old:1"].blocked and byl["old:1"].size == 300_000_000
+        assert byl["web:1"].blocked and byl["kindest/node:v1.33.1"].blocked
+        assert not byl["dead-db"].blocked and byl["runner"].blocked.startswith("running")
+        assert byl["kind-cluster-worker"].blocked == cm.KIND_WARNING          # stopped, still not selectable
+        assert not byl["dbdata"].blocked and cm.VOLUME_WARNING in byl["dbdata"].note
+        assert byl["busy"].blocked and ctxn == "kind-kind-cluster"
+        assert byl["default/web-abc"].note.startswith("owned by ReplicaSet")
+        assert "gone for good" in byl["default/lonely"].note
+        assert byl["kube-system/coredns-1"].blocked and not byl["default/lonely"].blocked
+
+
+def test_colima_remove_needs_typed_yes_and_never_forces():
+    with sandbox() as (T, H):
+        sock, canned = colima_up(T, H)
+        u = "unix://" + sock
+        with stub_subprocess(canned, which=WH) as calls:
+            inv = cm.docker_inventory(sock)
+            _, pods, _ = cm.kube_pods("default")
+        pick = {i.label: i for i in inv["image"] + inv["container"] + inv["volume"] + pods}
+        sel = [pick[k] for k in ("old:1", "dead-db", "dbdata", "default/lonely")]
+        for answer in ("", "y", "no", "YESS"):
+            with stub_subprocess(canned, which=WH) as calls, terminal(True, [answer]):
+                assert cm.colima_remove(sel, sock, "kind-kind-cluster", "default", False) == 0
+            assert not mutating(calls), answer
+        with stub_subprocess(canned, which=WH) as calls, terminal(True, ["yes"]) as out:
+            assert cm.colima_remove(sel, sock, "kind-kind-cluster", "default", False) == 4
+        assert mutating(calls) == [["docker", "--host", u, "rmi", "old:1"],
+                                   ["docker", "--host", u, "rm", "0a" * 32],
+                                   ["docker", "--host", u, "volume", "rm", "dbdata"],
+                                   ["kubectl", "--context", "kind-kind-cluster", "delete", "pod", "lonely", "-n",
+                                    "default"]]
+        assert not any(x.startswith("-") and x not in ("--host", "--context", "-n") for a in mutating(calls)
+                       for x in a) and not any("-f" in a or "--force" in a for a in calls)
+        text = out.getvalue()
+        assert "cannot be undone" in text and "gone for good" in text and "freed about" in text
+        log = open(cm.LOG_FILE).read()
+        assert log.count("removed ") == 4 and "removed image old:1" in log and "docker system df" in log
+        assert not cm._MUTATION_ARMED
+
+
+def test_colima_remove_dry_run_mutates_nothing():
+    with sandbox() as (T, H):
+        sock, canned = colima_up(T, H)
+        with stub_subprocess(canned, which=WH):
+            inv = cm.docker_inventory(sock)
+            _, pods, _ = cm.kube_pods("default")
+        sel = [i for i in inv["image"] + inv["volume"] + pods if not i.blocked]
+        with stub_subprocess(canned, which=WH) as calls, terminal(True, []) as out:     # no answer is ever asked
+            assert cm.colima_remove(sel, sock, "kind-kind-cluster", "default", True) == 0
+        assert not mutating(calls) and not calls and "DRY-RUN" in out.getvalue() and "rmi old:1" in out.getvalue()
+        assert "DRYRUN" in open(cm.LOG_FILE).read()
+
+
+def test_colima_remove_rechecks_and_reports_docker_refusal():
+    with sandbox() as (T, H):
+        sock, canned = colima_up(T, H)
+        with stub_subprocess(canned, which=WH):
+            inv = cm.docker_inventory(sock)
+        sel = [i for i in inv["image"] + inv["volume"] if not i.blocked]
+        # meanwhile the image got used and the volume vanished
+        now = _df([IMG_USED, dict(IMG_OLD, Containers="1"), IMG_KIND], CTRS, [VOLS[1]])
+        _, canned2 = colima_up(T, H, df=now)
+        with stub_subprocess(canned2, which=WH) as calls, terminal(True, ["yes"]) as out:
+            assert cm.colima_remove(sel, sock, "kind-kind-cluster", "default", False) == 0
+        assert not mutating(calls) and "in use by 1" in out.getvalue() and "no longer exists" in out.getvalue()
+        # Docker itself refuses (rc 1): reported, not counted
+        _, canned3 = colima_up(T, H, rm_rc=1)
+        with stub_subprocess(canned3, which=WH) as calls, terminal(True, ["yes"]) as out:
+            assert cm.colima_remove(sel, sock, "kind-kind-cluster", "default", False) == 0
+        assert len(mutating(calls)) == 2 and "refused" in out.getvalue()
+
+
+def test_colima_pods_quiet_when_cluster_unreachable_or_not_local():
+    with sandbox() as (T, H):
+        sock, canned = colima_up(T, H, pods=None)
+        with stub_subprocess(canned, which=WH):
+            assert cm.kube_pods("default") == ("", [], "")
+        sock, canned = colima_up(T, H, ctx="prod-eks")
+        with stub_subprocess(canned, which=WH) as calls:
+            ctxn, pods, note = cm.kube_pods("default")
+        assert pods == [] and "prod-eks" in note and not [a for a in calls if "prod-eks" in a[1:3]]
+
+
+def test_colima_names_are_validated_and_nothing_else_can_run():
+    with sandbox() as (T, H):
+        sock, canned = colima_up(T, H)
+        u = ["docker", "--host", "unix://" + sock]
+        ok = [u + ["rmi", "old:1"], u + ["rm", "ab" * 32], u + ["volume", "rm", "dbdata"],
+              ["kubectl", "--context", "kind-kind-cluster", "delete", "pod", "p-1", "-n", "default"]]
+        assert all(cm._mutation_ok(a, sock, "kind-kind-cluster") for a in ok)
+        bad = [u + ["rmi", "-f", "old:1"], u + ["rmi", "--force", "x"], u + ["rm", "-f", "ab" * 32],
+               u + ["rm", "-fv", "ab" * 32], u + ["rm", "ab" * 32, "-f"], u + ["volume", "rm", "-f", "dbdata"],
+               u + ["volume", "rm", "a;b"], u + ["volume", "rm", "$(x)"], u + ["volume", "rm", "-x"],
+               u + ["rmi", "a b"], u + ["rm", "ABC"], u + ["system", "prune"], u + ["system", "prune", "-a"],
+               u + ["volume", "prune"], u + ["rmi", "../x"],
+               ["docker", "--host", "unix:///other.sock", "rmi", "old:1"], ["sudo"] + u + ["rmi", "old:1"],
+               ["kubectl", "--context", "kind-kind-cluster", "delete", "pod", "p", "-n", "kube-system"],
+               ["kubectl", "--context", "kind-kind-cluster", "delete", "pod", "p", "-n", "kube-foo"],
+               ["kubectl", "--context", "kind-kind-cluster", "delete", "pod", "-A"],
+               ["kubectl", "--context", "kind-kind-cluster", "delete", "pod", "--all", "-n", "default"],
+               ["kubectl", "--context", "kind-kind-cluster", "delete", "ns", "default"],
+               ["kubectl", "--context", "kind-kind-cluster", "delete", "node", "n", "-n", "default"],
+               ["kubectl", "--context", "kind-kind-cluster", "delete", "pod", "P_x", "-n", "default"],
+               ["kubectl", "--context", "prod", "delete", "pod", "p", "-n", "default"],
+               ["kubectl", "--context", "kind-kind-cluster", "delete", "pod", "p", "-n", "default", "--force"],
+               ["colima", "delete"], ["kind", "delete", "cluster"]]
+        assert not any(cm._mutation_ok(a, sock, "kind-kind-cluster") for a in bad), \
+            [a for a in bad if cm._mutation_ok(a, sock, "kind-kind-cluster")]
+        # not armed / not at a terminal: refused even for a valid command
+        with stub_subprocess(canned, which=WH) as calls, terminal(True):
+            for a in ok:
+                try:
+                    cm._run_mutation(a, sock, "kind-kind-cluster")
+                    assert False, a
+                except cm.ScanPurityError:
+                    pass
+        assert not calls
+        cm._MUTATION_ARMED = True
+        try:
+            with stub_subprocess(canned, which=WH) as calls, terminal(False):
+                try:
+                    cm._run_mutation(ok[0], sock, "kind-kind-cluster")
+                    assert False
+                except cm.ScanPurityError:
+                    pass
+            assert not calls
+        finally:
+            cm._MUTATION_ARMED = False
+
+
+def test_colima_scan_stays_read_only_and_drill_is_unreachable_without_terminal():
+    import inspect
+    with sandbox() as (T, H):
+        sock, canned = colima_up(T, H)
+        u = ["docker", "--host", "unix://" + sock]
+        with stub_subprocess(canned, which=WH) as calls, terminal(False):
+            for bad in (u + ["rmi", "old:1"], u + ["rm", "ab" * 32], u + ["volume", "rm", "dbdata"],
+                        u + ["system", "prune"], u + ["images"], u + ["ps", "-a"],
+                        ["kubectl", "--context", "kind-kind-cluster", "delete", "pod", "p", "-n", "default"],
+                        ["kubectl", "--context", "prod", "get", "pods", "-A", "-o", "json", "--request-timeout=8s"],
+                        ["kubectl", "--context", "kind-kind-cluster", "get", "secrets", "-A", "-o", "json",
+                         "--request-timeout=8s"]):
+                assert refused(bad), bad
+            for good in (u + ["system", "df", "-v", "--format", "{{json .}}"], ["kubectl", "config", "current-context"],
+                         ["kubectl", "--context", "kind-kind-cluster", "get", "pods", "-A", "-o", "json",
+                          "--request-timeout=8s"]):
+                assert not refused(good), good
+            # --clean all -y, --scan, and a non-terminal run of the menu never remove anything
+            cm.main(["--clean", "all", "-y", "--area", "docker"])
+            cm.main(["--scan"])
+            assert cm.colima_drill(stub_ctx(), {"dry": False}) is False
+        with stub_subprocess(canned, which=WH) as calls, terminal(True, []) as out:
+            assert cm.colima_drill(stub_ctx(yes=True), {"dry": False}) is False        # -y: refused
+        assert not mutating(calls) and not calls
+        assert "never with -y" in out.getvalue()
+        for fn in (cm.Executor, cm.main, cm.interactive, cm.scan_all, cm.scan_docker, cm.execute):
+            assert "colima_drill(" not in inspect.getsource(fn) and "colima_remove(" not in inspect.getsource(fn)
+        assert "colima_drill(" in inspect.getsource(cm.area_view)
+
+
+def test_colima_drill_end_to_end_stopped_says_start_colima():
+    with sandbox() as (T, H):
+        colima_home(H)
+        with stub_subprocess(CANNED, which=WH) as calls, terminal(True) as out:
+            assert cm.colima_drill(stub_ctx(), {"dry": False}) is False
+        assert "Start Colima" in out.getvalue() and not calls
+    with sandbox() as (T, H):
+        sock, canned = colima_up(T, H)
+        # number 1 is the only selectable image (old:1); then yes; Enter; back
+        with stub_subprocess(canned, which=WH) as calls, terminal(True, ["1", "yes", "", "b"]) as out:
+            assert cm.colima_drill(stub_ctx(), {"dry": False}) is True
+        assert mutating(calls) == [["docker", "--host", "unix://" + sock, "rmi", "old:1"]]
 
 
 if __name__ == "__main__":

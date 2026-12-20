@@ -28,6 +28,10 @@ Usage:
                                        models or "Empty the Trash": pick those by number in the menu)
   clean_linux --area caches,logs ...   limit to some areas (see --list-areas)
   clean_linux --dry-run --clean recommended     simulate only
+
+Docker / Colima (area 14) appears only while Colima runs. Its sizes are information; in the interactive menu, key
+c opens Colima so you can remove images, containers, volumes and Kubernetes pods yourself, one confirmed batch
+(you type yes) at a time. It is never part of --clean, -y, Smart Clean or a non-interactive run.
 """
 
 import argparse
@@ -123,10 +127,18 @@ def _scan_allowed(argv: List[str]) -> bool:
     if name in CONTAINER_TOOLS:      # read-only queries, and only while Colima is running
         socks = colima_running()
         if name == "docker":
-            return (args[:1] == ["--host"] and args[2:4] == ["system", "df"]
-                    and args[1] in ["unix://" + s for s in socks.values()]
-                    and all(x in ("--format", "{{.Type}}|{{.Size}}|{{.Reclaimable}}") for x in args[4:]))
+            if not (args[:1] == ["--host"] and args[2:4] == ["system", "df"]
+                    and args[1] in ["unix://" + s for s in socks.values()]):
+                return False
+            # read-only listings only (the Docker / Colima drill-in): totals, or the verbose JSON listing
+            return (all(x in ("--format", "{{.Type}}|{{.Size}}|{{.Reclaimable}}") for x in args[4:])
+                    or args[4:] == ["-v", "--format", "{{json .}}"])
         if name == "kubectl":
+            if socks and args == ["config", "current-context"]:
+                return True
+            if (socks and len(args) == 8 and args[0] == "--context" and LOCAL_KUBE_CTX_RE.match(args[1])
+                    and args[2:] == ["get", "pods", "-A", "-o", "json", "--request-timeout=8s"]):
+                return True
             return (args[:1] == ["--context"] and len(args) > 3 and args[1] in [_colima_context(p) for p in socks]
                     and args[2] == "get" and args[3] in ("nodes", "pods", "persistentvolumes")
                     and all(x in ("-A", "--no-headers", "--request-timeout=10s") for x in args[4:]))
@@ -147,6 +159,7 @@ def _scan_allowed(argv: List[str]) -> bool:
 
 
 CONTAINER_TOOLS = ("colima", "docker", "kubectl", "kind", "limactl")
+LOCAL_KUBE_CTX_RE = re.compile(r"^(kind-[A-Za-z0-9][\w.-]*|colima(-[\w.-]+)?)$")   # local clusters only
 
 
 def _colima_context(profile: str) -> str:
@@ -1361,7 +1374,8 @@ AREAS = [
     ("editors", "Code Editors", "VS Code family: old extensions, caches, orphan workspace data"),
     ("dev", "Developer Tools & Package Caches", "npm, pip, Maven, Gradle, Sonar, NVM, AI models …"),
     ("projects", "Project Junk", "node_modules, venvs, target/, build/, __pycache__"),
-    ("docker", "Docker / Colima", "Colima, Docker and Kubernetes (information only)"),
+    ("docker", "Docker / Colima", "Shown only while Colima runs: sizes are information; open it with  c  to remove "
+                                  "images, containers, volumes, pods"),
     ("wine", "Wine & Bottles", "Wine prefix, Bottles templates/runners, Wine caches"),
     ("hogs", "Hidden Space Hogs", "Huge files hidden inside app data and dot-folders"),
     ("downloads", "Downloads Folder", "Installed .debs, used installers, partial and old downloads"),
@@ -3736,7 +3750,8 @@ COLIMA_OWNERS = ["colima", "limactl", "qemu-system-x86_64"]
 
 
 def scan_docker(ctx: Ctx) -> List[Finding]:
-    """Information only. Nothing here is ever removed, and no container command runs unless Colima is running."""
+    """The area exists only while Colima runs (nothing is queried or listed otherwise). The sizes are information;
+    removals happen only in the interactive drill-in (colima_drill), never from here."""
     out: List[Finding] = []
     j = os.path.join
     ctx.claim(*(container_roots() + [j(HOME, ".docker")]))
@@ -3744,6 +3759,9 @@ def scan_docker(ctx: Ctx) -> List[Finding]:
     def info(title, why, paths=None, **kw):
         out.append(mk("docker", title, KEEP, why, paths=paths, action=ACT_NONE, keep_zero=True, **kw))
 
+    running = colima_running()
+    if not running:
+        return out
     desktop = j(HOME, ".docker", "desktop", "vms")
     if isdir(desktop):
         info("Docker Desktop virtual machine", "Docker Desktop's disk. Manage it in Docker Desktop.",
@@ -3751,15 +3769,15 @@ def scan_docker(ctx: Ctx) -> List[Finding]:
     if shutil.which("dockerd"):
         info("Native Docker engine installed (not queried)",
              "clean_linux reads Docker only through a running Colima VM.", size=0)
-    running = colima_running()
     root = next((r for r in colima_dirs() if isdir(r)), "")
     if root:
         lima = j(root, "_lima")
         disk = j(lima, "_disks", "colima", "datadisk")
         if os.path.isfile(disk):
             info("Colima container data disk (all images, containers, volumes)",
-                 "Virtual disk holding all your container data (last modified %s). Information only; clean_linux "
-                 "never deletes it." % time.strftime("%Y-%m-%d", time.localtime(mtime(disk))), paths=[disk],
+                 "Virtual disk holding all your container data (last modified %s). Size is information; clean_linux "
+                 "never deletes it. To free space, open Colima with  c  and remove images, containers, volumes or "
+                 "pods yourself." % time.strftime("%Y-%m-%d", time.localtime(mtime(disk))), paths=[disk],
                  apparent=apparent_size(disk))
         vm = _lex([j(lima, "colima", "basedisk"), j(lima, "colima", "diffdisk")])
         if vm:
@@ -3768,14 +3786,372 @@ def scan_docker(ctx: Ctx) -> List[Finding]:
         logs = [p for p in sorted(set(_gl(lima, "colima", "*.log"))) if _regular_file(p) and du(p) > 1e6]
         if logs:
             info("Colima / Lima logs", "VM log files. Information only.", paths=logs, location=j(lima, "colima"))
-    if running:
-        for profile, sock in sorted(running.items()):
-            _docker_info(out, profile, sock)
-    elif root or shutil.which("colima") or shutil.which("docker"):
-        info("Colima is stopped: nothing was queried",
-             "No colima, docker or kubectl command is run while Colima is stopped. Start it and re-scan to see "
-             "images, volumes and pods.", size=0)
+    for profile, sock in sorted(running.items()):
+        _docker_info(out, profile, sock)
     return out
+
+
+# ---------------------------------------------------------------- Docker / Colima drill-in (interactive removals)
+# The only place in clean_linux that removes images, containers, volumes or pods. Reachable only from the Docker /
+# Colima area menu (key  c ), at a terminal, never with -y, never from --clean or Smart Clean. Every batch is listed
+# and needs a typed "yes"; nothing is ever forced; Colima is never started, stopped or deleted.
+
+DOCKER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
+IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:-]{0,254}$")
+DOCKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$")
+KUBE_NS_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+KUBE_POD_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+SYSTEM_NAMESPACES = {"kube-system", "kube-public", "kube-node-lease", "local-path-storage", "ingress-nginx",
+                     "cert-manager", "metallb-system", "default-system"}
+KIND_WARNING = "part of a kind Kubernetes cluster: removing it destroys the cluster"
+VOLUME_WARNING = "may hold database data, cannot be undone"
+_MUTATION_ARMED = False       # True only between the typed "yes" and the end of that batch
+
+
+def _is_system_ns(ns: str) -> bool:
+    return ns in SYSTEM_NAMESPACES or ns.startswith("kube-")
+
+
+@dataclass
+class DItem:
+    kind: str                 # image | container | volume | pod
+    ident: str                # exactly what is passed to the command ("" when the name is not safe to pass)
+    label: str
+    detail: str = ""
+    size: int = 0
+    ns: str = ""
+    blocked: str = ""         # why it cannot be selected ("" = selectable)
+    note: str = ""            # warning shown next to the item and in the plan
+
+
+def _dk(sock: str, *args: str) -> List[str]:
+    return ["docker", "--host", "unix://" + sock] + list(args)
+
+
+def _int(x) -> int:
+    try:
+        return int(str(x).strip())
+    except ValueError:
+        return 0
+
+
+def docker_inventory(sock: str) -> Optional[Dict[str, List[DItem]]]:
+    """Images, containers and volumes of one running Colima VM (read-only `docker system df -v`)."""
+    rc, o, _ = run(_dk(sock, "system", "df", "-v", "--format", "{{json .}}"), 120)
+    if rc != 0:
+        return None
+    try:
+        data = json.loads(o)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    images: List[DItem] = []
+    names: Dict[str, str] = {}
+    tags_of: Dict[str, int] = {}
+    for r in data.get("Images") or []:
+        tags_of[str(r.get("ID", ""))] = tags_of.get(str(r.get("ID", "")), 0) + 1
+    for r in data.get("Images") or []:
+        iid, repo, tag = str(r.get("ID", "")), str(r.get("Repository", "")), str(r.get("Tag", ""))
+        dangling = repo in ("", "<none>") or tag in ("", "<none>")
+        label = "%s:%s" % (repo, tag) if not dangling else "<untagged> " + iid.replace("sha256:", "")[:12]
+        names.setdefault(iid, label)
+        ident = iid if dangling else label
+        ok = bool(IMAGE_ID_RE.match(ident) or (IMAGE_REF_RE.match(ident) and ".." not in ident and "//" not in ident))
+        users = _int(r.get("Containers"))
+        blocked = ""
+        if not ok:
+            blocked = "name has unusual characters: remove it yourself"
+        elif users > 0:
+            blocked = "in use by %d container(s)" % users
+        note = ""
+        if tags_of.get(iid, 0) > 1 and not dangling:
+            note = "image has %d tags: this removes only the tag %s" % (tags_of[iid], label)
+        images.append(DItem("image", ident if ok else "", label, "%s  %s" % (iid.replace("sha256:", "")[:12],
+                            "in use" if users else "not in use"), parse_size(str(r.get("Size", ""))), "", blocked, note))
+    containers: List[DItem] = []
+    for r in data.get("Containers") or []:
+        cid, nm = str(r.get("ID", "")), str(r.get("Names", "")).split(",")[0]
+        image = names.get(str(r.get("Image", "")), str(r.get("Image", "")))
+        state, labels = str(r.get("State", "")).lower(), str(r.get("Labels", "") or "")
+        kind_node = "io.x-k8s.kind.cluster=" in labels or image.startswith("kindest/node")
+        blocked, note = "", ""
+        if kind_node:
+            blocked = note = KIND_WARNING
+        elif state != "exited" and state != "created" and state != "dead":
+            blocked = "%s: stop it yourself first" % (state or "not stopped")
+        elif not (DOCKER_ID_RE.match(cid) and DOCKER_NAME_RE.match(nm)):
+            blocked = "name has unusual characters: remove it yourself"
+        containers.append(DItem("container", cid if DOCKER_ID_RE.match(cid) else "", nm or cid[:12],
+                                "%s  %s" % (image, str(r.get("Status", ""))), parse_size(str(r.get("Size", ""))),
+                                "", blocked, note))
+    volumes: List[DItem] = []
+    for r in data.get("Volumes") or []:
+        nm, links = str(r.get("Name", "")), _int(r.get("Links"))
+        blocked = ""
+        if not DOCKER_NAME_RE.match(nm):
+            blocked = "name has unusual characters: remove it yourself"
+        elif links > 0:
+            blocked = "in use by %d container(s)" % links
+        volumes.append(DItem("volume", nm if not blocked.startswith("name") else "", nm if len(nm) < 50 else nm[:12] + "…",
+                             "in use" if links else "not in use", parse_size(str(r.get("Size", ""))), "", blocked,
+                             VOLUME_WARNING))
+    return {"image": images, "container": containers, "volume": volumes}
+
+
+def kube_pods(profile: str) -> Tuple[str, List[DItem], str]:
+    """(context, pods, note) from the CURRENT kubectl context (a local kind / colima cluster only); quiet on failure."""
+    if not shutil.which("kubectl"):
+        return "", [], ""
+    rc, o, _ = run(["kubectl", "config", "current-context"], 10)
+    cur = o.strip() if rc == 0 else ""
+    cands: List[str] = []
+    note = ""
+    if cur and LOCAL_KUBE_CTX_RE.match(cur):
+        cands.append(cur)
+    elif cur:
+        note = "kubectl context %s is not a local kind/colima cluster: its pods are not listed" % cur
+    if _colima_context(profile) not in cands:
+        cands.append(_colima_context(profile))
+    for ctx_name in cands:
+        rc, o, _ = run(["kubectl", "--context", ctx_name, "get", "pods", "-A", "-o", "json",
+                        "--request-timeout=8s"], 20)
+        if rc != 0:
+            continue
+        try:
+            items = json.loads(o).get("items") or []
+        except (ValueError, AttributeError):
+            continue
+        pods: List[DItem] = []
+        for it in items:
+            md = it.get("metadata") or {}
+            ns, nm = str(md.get("namespace", "")), str(md.get("name", ""))
+            owners = [str(x.get("kind", "")) for x in md.get("ownerReferences") or []]
+            phase = str((it.get("status") or {}).get("phase", ""))
+            blocked, pnote = "", ""
+            if _is_system_ns(ns):
+                blocked = "system namespace: not selectable"
+            elif not (KUBE_NS_RE.match(ns) and KUBE_POD_RE.match(nm)):
+                blocked = "name has unusual characters: remove it yourself"
+            if owners:
+                pnote = "owned by %s: it is recreated automatically" % "/".join(owners)
+            else:
+                pnote = "no owner: once deleted it is gone for good"
+            pods.append(DItem("pod", nm if not blocked.startswith("name") else "", "%s/%s" % (ns, nm),
+                              "%s%s" % (phase, "  (terminating)" if md.get("deletionTimestamp") else ""), 0, ns,
+                              blocked, pnote))
+        return ctx_name, pods, note
+    return "", [], note
+
+
+def _mutation_ok(argv: List[str], sock: str, kctx: str) -> bool:
+    """The only commands that may change anything: one image / container / volume / pod, never with a flag."""
+    if sock not in colima_running().values():
+        return False
+    a = list(argv)
+    if a[:3] == ["docker", "--host", "unix://" + sock]:
+        r = a[3:]
+        if len(r) == 2 and r[0] == "rmi":
+            return bool(IMAGE_ID_RE.match(r[1]) or (IMAGE_REF_RE.match(r[1]) and ".." not in r[1] and "//" not in r[1]))
+        if len(r) == 2 and r[0] == "rm":
+            return bool(DOCKER_ID_RE.match(r[1]))
+        if len(r) == 3 and r[:2] == ["volume", "rm"]:
+            return bool(DOCKER_NAME_RE.match(r[2]))
+        return False
+    if a[:3] == ["kubectl", "--context", kctx] and LOCAL_KUBE_CTX_RE.match(kctx):
+        r = a[3:]
+        return (len(r) == 5 and r[:2] == ["delete", "pod"] and r[3] == "-n" and bool(KUBE_POD_RE.match(r[2]))
+                and bool(KUBE_NS_RE.match(r[4])) and not _is_system_ns(r[4]))
+    return False
+
+
+def _run_mutation(argv: List[str], sock: str, kctx: str) -> Tuple[int, str, str]:
+    """Run one validated removal. Refused unless armed by a typed yes at a terminal; run() itself never allows it."""
+    if not _MUTATION_ARMED or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ScanPurityError("removal refused: needs the confirmed interactive Colima menu")
+    if not _mutation_ok(argv, sock, kctx):
+        raise ScanPurityError("command not allowed in the Colima menu: %s" % " ".join(argv))
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=180, errors="replace",
+                           stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout or "", p.stderr or ""
+    except FileNotFoundError:
+        return 127, "", "command not found: %s" % argv[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out"
+    except OSError as e:
+        return 1, "", str(e)
+
+
+def _item_cmd(it: DItem, sock: str, kctx: str) -> List[str]:
+    if it.kind == "image":
+        return _dk(sock, "rmi", it.ident)
+    if it.kind == "container":
+        return _dk(sock, "rm", it.ident)
+    if it.kind == "volume":
+        return _dk(sock, "volume", "rm", it.ident)
+    return ["kubectl", "--context", kctx, "delete", "pod", it.ident, "-n", it.ns]
+
+
+def _docker_total(sock: str) -> Optional[int]:
+    rc, o, _ = run(_dk(sock, "system", "df", "--format", "{{.Type}}|{{.Size}}|{{.Reclaimable}}"), 90)
+    rows = [l.split("|") for l in o.splitlines() if l.count("|") == 2] if rc == 0 else []
+    return sum(parse_size(r[1]) for r in rows) if rows else None
+
+
+def _fresh(kind: str, it: DItem, sock: str, profile: str) -> Optional[DItem]:
+    """The same item as it is right now (None = gone or unreadable)."""
+    if kind == "pod":
+        _, pods, _ = kube_pods(profile)
+        return next((p for p in pods if p.ident == it.ident and p.ns == it.ns), None)
+    inv = docker_inventory(sock)
+    return next((x for x in (inv or {}).get(kind, []) if x.ident == it.ident), None)
+
+
+def colima_remove(items: List[DItem], sock: str, kctx: str, profile: str, dry: bool) -> int:
+    """List exactly what will be removed, ask for a typed yes, then remove one by one. Returns how many were removed."""
+    global _MUTATION_ARMED
+    todo = []
+    for it in items:
+        if it.blocked or not it.ident:
+            print(c("  Not removable: %s — %s" % (it.label, it.blocked or "unsafe name"), YELLOW))
+        else:
+            todo.append(it)
+    if not todo:
+        return 0
+    total = sum(i.size for i in todo)
+    print()
+    print(c("  This %s:" % ("would be removed (DRY-RUN: nothing runs)" if dry else "will be removed"), BOLD))
+    for i in todo:
+        print("   %-9s %-44s %10s" % (i.kind, trunc(i.label, 44), human(i.size) if i.size else "—"))
+        print(c("             " + shlex.join(_item_cmd(i, sock, kctx)), DIM))
+        if i.note:
+            print(c("             ! " + i.note, YELLOW))
+    if total:
+        print("  Together about %s." % human(total))
+    if any(i.kind == "volume" for i in todo):
+        print(c("  ! Volumes %s." % VOLUME_WARNING, RED))
+    if any(i.kind == "pod" for i in todo):
+        print(c("  ! Pods owned by a Deployment / ReplicaSet / StatefulSet are recreated; pods without an owner "
+                "are gone for good.", YELLOW))
+    print(c("  Nothing is forced: Docker refuses anything still in use, and that item is skipped.", DIM))
+    if dry:
+        for i in todo:
+            LOG.write("DRYRUN", "colima: would run %s" % shlex.join(_item_cmd(i, sock, kctx)))
+        return 0
+    answer = prompt("\n  Type yes to remove these %d item(s) (Enter cancels): " % len(todo))
+    if answer.strip().lower() != "yes":
+        print(c("  Cancelled — nothing was removed.", GREEN))
+        LOG.write("COLIMA", "cancelled batch of %d item(s)" % len(todo))
+        return 0
+    before = _docker_total(sock)
+    done = 0
+    _MUTATION_ARMED = True
+    try:
+        for i in todo:
+            fresh = _fresh(i.kind, i, sock, profile)
+            if fresh is None:
+                print(c("  skipped %s: it no longer exists" % i.label, YELLOW))
+                LOG.write("COLIMA", "skipped %s %s: gone" % (i.kind, i.label))
+                continue
+            if fresh.blocked or not fresh.ident:
+                print(c("  skipped %s: %s" % (i.label, fresh.blocked or "unsafe name"), YELLOW))
+                LOG.write("COLIMA", "skipped %s %s: %s" % (i.kind, i.label, fresh.blocked))
+                continue
+            cmd = _item_cmd(fresh, sock, kctx)
+            rc, out, err = _run_mutation(cmd, sock, kctx)
+            if rc == 0:
+                done += 1
+                print(c("  removed %s %s" % (i.kind, i.label), GREEN))
+                LOG.write("COLIMA", "removed %s %s (%s) via %s" % (i.kind, i.label, human(fresh.size), shlex.join(cmd)))
+            else:
+                why = (err or out).strip().splitlines()[0] if (err or out).strip() else "rc=%d" % rc
+                print(c("  refused %s: %s" % (i.label, trunc(why, 90)), YELLOW))
+                LOG.write("COLIMA", "failed %s %s rc=%d: %s" % (i.kind, i.label, rc, why))
+    finally:
+        _MUTATION_ARMED = False
+    after = _docker_total(sock)
+    print()
+    if before is not None and after is not None:
+        print(c("  Removed %d of %d item(s). Docker usage before %s, after %s: freed about %s inside Colima." % (
+            done, len(todo), human(before), human(after), human(max(0, before - after))), BOLD))
+        LOG.write("COLIMA", "batch done: %d/%d removed, docker system df %s -> %s" % (
+            done, len(todo), human(before), human(after)))
+        if done:
+            print(c("  The Colima disk file on your computer may not shrink until the VM trims it.", DIM))
+    else:
+        print(c("  Removed %d of %d item(s)." % (done, len(todo)), BOLD))
+        LOG.write("COLIMA", "batch done: %d/%d removed" % (done, len(todo)))
+    return done
+
+
+def colima_drill(ctx: Ctx, state: Dict[str, bool]) -> bool:
+    """The  c  menu of the Docker / Colima area. Returns True when something was removed."""
+    if ctx.opts.yes or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(c("  The Colima menu removes things only at a terminal, one confirmed batch at a time "
+                "(never with -y or in a script).", YELLOW))
+        return False
+    running = colima_running()
+    if not running or not shutil.which("docker"):
+        print(c("  Colima is not running. Start Colima and re-scan; clean_linux never starts it.", YELLOW))
+        return False
+    profile = sorted(running)[0]
+    if len(running) > 1:
+        names = sorted(running)
+        pick = prompt("  Which Colima profile? %s (Enter cancels) " % ", ".join(names))
+        if pick not in names:
+            return False
+        profile = pick
+    sock = running[profile]
+    removed = False
+    while True:
+        inv = docker_inventory(sock)
+        if inv is None:
+            print(c("  Docker in colima %s did not answer; nothing to show." % profile, YELLOW))
+            return removed
+        kctx, pods, knote = kube_pods(profile)
+        rows: List[DItem] = []
+        print()
+        print(c("── Inside Colima (%s) ── read-only until you confirm a removal" % profile, BOLD, CYAN))
+        if kctx:
+            print(c("  kubectl context: %s" % kctx, DIM))
+        elif knote:
+            print(c("  " + knote, DIM))
+        for title, kind, lst in (("IMAGES", "image", inv["image"]), ("CONTAINERS", "container", inv["container"]),
+                                 ("VOLUMES", "volume", inv["volume"]), ("PODS", "pod", pods)):
+            if kind == "pod" and not kctx:
+                continue
+            print()
+            print(c("  %s (%d)" % (title, len(lst)), BOLD))
+            if not lst:
+                print(c("     none", DIM))
+            for it in sorted(lst, key=lambda x: (bool(x.blocked), -x.size)):
+                rows.append(it)
+                n = len(rows)
+                tail = c("  [not selectable: %s]" % it.blocked, DIM) if it.blocked else (
+                    c("  ! %s" % it.note, YELLOW) if it.kind != "image" or it.note else "")
+                print("  %3d  %-40s %-34s %10s%s" % (n, trunc(it.label, 40), trunc(it.detail, 34),
+                                                      human(it.size) if it.size else "—", tail))
+        print()
+        print("  %s remove by number (e.g. 1,3-5)   %s refresh   %s dry-run%s   %s back" % (
+            c("N", BOLD), c("r", BOLD), c("d", BOLD), c(" (ON)", YELLOW) if state["dry"] else "", c("b", BOLD)))
+        ch = prompt("\n  colima> ").lower()
+        if ch in ("", "b", "back", "q"):
+            return removed
+        if ch == "r":
+            continue
+        if ch == "d":
+            state["dry"] = not state["dry"]
+            print(c("  Dry-run is now %s." % ("ON — only prints the commands" if state["dry"] else "OFF"), YELLOW))
+            continue
+        sel = parse_selection(ch, len(rows))
+        if not sel:
+            print(c("  Type item numbers from the list, e.g.  2  or  1,3-5.", YELLOW))
+            continue
+        if colima_remove([rows[i - 1] for i in sel], sock, kctx, profile, state["dry"]):
+            removed = True
+        prompt("\n  Press Enter to continue… ")
 
 
 # ---------------------------------------------------------------- Wine & Bottles
@@ -7284,6 +7660,8 @@ def dashboard(ctx: Ctx, res: Dict[str, List[Finding]], dry_run: bool):
     n_all = 0
     for i, (key, title, _) in enumerate(AREAS, 1):
         fs = [f for f in res.get(key, []) if f.status != "done"]
+        if key == "docker" and not fs:
+            continue                     # the Docker / Colima area appears only while Colima runs
         r = [f for f in fs if f.rec == REC]
         v = [f for f in fs if f.rec == REV]
         tot_r += r
@@ -7291,11 +7669,20 @@ def dashboard(ctx: Ctx, res: Dict[str, List[Finding]], dry_run: bool):
         n_all += len(fs)
         rs = unique_size(r)
         vs = unique_size(v)
-        line = "  %2d  %-40s %12s %12s %7s" % (i, trunc(title, 40), human(rs) if r else "—", human(vs) if v else "—",
-                                               len(fs) or "·")
+        rtxt = human(rs) if r else "—"
+        vtxt = human(vs) if v else "—"
+        if key == "docker":
+            # Colima's disks are information only (never counted in the totals); show their size so the row isn't blank
+            disk = sum(f.size for f in fs if f.title.startswith("Colima") and "disk" in f.title)
+            if disk:
+                vtxt = human(disk) + "*"
+        line = "  %2d  %-40s %12s %12s %7s" % (i, trunc(title, 40), rtxt, vtxt, len(fs) or "·")
         print(c(line, DIM) if not fs else line)
     print(c("  " + "─" * (w - 4), DIM))
     print(c("      %-40s %12s %12s %7d" % ("TOTAL", human(unique_size(tot_r)), human(unique_size(tot_v)), n_all), BOLD))
+    if any(k == "docker" and res.get(k) for k in res):
+        print(c("      * Colima disk size: information only, not part of the totals (open area 14, then c, to remove "
+                "images, containers, volumes or pods)", DIM))
     print()
     print("  %s open an area   %s smart-clean all RECOMMENDED   %s full report   %s export JSON" % (
         c("[1-%d]" % len(AREAS), BOLD), c("S", BOLD, GREEN), c("F", BOLD), c("E", BOLD)))
@@ -7365,7 +7752,11 @@ def area_view(ctx: Ctx, res: Dict[str, List[Finding]], key: str, state: Dict[str
         print()
         print(c("── %d. %s ── %s" % (idx, AREA_TITLE[key], AREA_DESC[key]), BOLD, CYAN))
         if not fs:
-            print(c("  Nothing found here — this area is clean. ✔", GREEN))
+            if key == "docker":
+                print(c("  Colima is not running, so there is nothing to show. Start Colima yourself and re-scan "
+                        "(R in the main menu); clean_linux never starts it.", YELLOW))
+            else:
+                print(c("  Nothing found here — this area is clean. ✔", GREEN))
             prompt("\n  Press Enter to go back… ")
             return
         fs.sort(key=lambda x: REC_ORDER[x.rec])     # numbering follows the sections shown
@@ -7384,6 +7775,9 @@ def area_view(ctx: Ctx, res: Dict[str, List[Finding]], key: str, state: Dict[str
         print("  %s details of item 2   %s always ignore item 2   %s back%s" % (
             c("i 2", BOLD), c("x 2", BOLD), c("b", BOLD),
             c("   (dry-run ON)", YELLOW) if state["dry"] else ""))
+        if key == "docker":
+            print("  %s open Colima: list its images, containers, volumes and pods; remove the ones you pick "
+                  "(one confirmed batch at a time)" % c("c", BOLD, CYAN))
         if notice:
             print("\n" + notice)
             notice = ""
@@ -7391,6 +7785,11 @@ def area_view(ctx: Ctx, res: Dict[str, List[Finding]], key: str, state: Dict[str
         low = ch.lower()
         if low in ("b", "back", "", "q"):
             return
+        if low == "c" and key == "docker":
+            if colima_drill(ctx, state):
+                notice = c("  Colima changed: these sizes are from before. Press R in the main menu to re-scan.",
+                           YELLOW)
+            continue
         if low == "r":
             if not rec:
                 n_rev = len([f for f in fs if f.rec == REV and f.status != "done"])
